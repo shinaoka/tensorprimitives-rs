@@ -276,7 +276,40 @@ pub unsafe fn execute<T>(
 {
     // SAFETY: forwarded unchanged; `usize::MAX` imposes no cap, so the thread
     // count is the plan's, exactly as before this parameter existed.
-    unsafe { execute_capped(plan, alpha, a, b, beta, c, d, usize::MAX) }
+    unsafe { execute_capped(plan, alpha, a, b, beta, c, d, usize::MAX, None) }
+}
+
+/// [`execute`], on a caller-supplied broadcast pool.
+///
+/// The pool's [`width`](crate::pool::BroadcastPool::width) caps the thread
+/// count this call may use, replacing the plan's own (the plan's
+/// `with_threads` and `TENSORCONTRACT_THREADS` still bound it from above).
+/// Nested parallelism without oversubscription: a host that already
+/// parallelises at a higher level hands its pool to the engine instead of the
+/// engine spawning its own threads.
+///
+/// # Safety
+///
+/// As [`execute`].
+// Eight arguments, against clippy's seven: seven are the contraction itself
+// and the pool is the eighth; bundling them would hide what the ABI-facing
+// entry points reach, exactly as for `execute_capped`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn execute_with_pool<T>(
+    plan: &Plan,
+    alpha: T,
+    a: *const T,
+    b: *const T,
+    beta: T,
+    c: *const T,
+    d: *mut T,
+    pool: &dyn crate::pool::BroadcastPool,
+) where
+    T: Element,
+    T::Real: KernelSet,
+{
+    // SAFETY: forwarded unchanged; the pool width is the cap.
+    unsafe { execute_capped(plan, alpha, a, b, beta, c, d, usize::MAX, Some(pool)) }
 }
 
 /// [`execute`], with an upper bound on the threads this call may use.
@@ -304,6 +337,7 @@ pub(crate) unsafe fn execute_capped<T>(
     c: *const T,
     d: *mut T,
     max_threads: usize,
+    caller_pool: Option<&dyn crate::pool::BroadcastPool>,
 ) where
     T: Element,
     T::Real: KernelSet,
@@ -417,7 +451,11 @@ pub(crate) unsafe fn execute_capped<T>(
     // three row panels and two column blocks uses six threads at most however
     // many were asked for and however much work it contains.
     let npanels = m.div_ceil(mr);
-    let want = plan.threads().min(max_threads.max(1));
+    // A caller-supplied pool caps the width from the outside: its width is the
+    // most threads this call may use, so a host that already parallelises does
+    // not get an engine that spawns a second, nested set.
+    let cap = caller_pool.map_or(max_threads, |p| p.width().min(max_threads));
+    let want = plan.threads().min(cap.max(1));
     let (pm, pn) = plan.partition_with(mr, nr, want);
     let p = pm * pn;
 
@@ -529,6 +567,19 @@ pub(crate) unsafe fn execute_capped<T>(
     #[cfg(feature = "std")]
     if crate::pool::enabled() && crate::pool::try_broadcast(p, &cell) {
         return;
+    }
+
+    // Caller-supplied pool, same decline contract as the internal one: a
+    // pinned partition (`TENSORCONTRACT_PARTITION=pmxpn`) overrides `want` and
+    // can exceed the pool width, and broadcasting only the first `p` cells of a
+    // wider grid would deadlock on the `pm`-way barriers — the cells beyond the
+    // width never execute while their group waits for them. Fall through to
+    // `std::thread::scope` instead; the result is identical either way.
+    if let Some(pool) = caller_pool {
+        if p <= pool.width() {
+            pool.broadcast(p, &cell);
+            return;
+        }
     }
 
     std::thread::scope(|scope| {

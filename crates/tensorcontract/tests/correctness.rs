@@ -20,7 +20,7 @@ use tensorcontract::element::{Element, Real};
 use tensorcontract::kernel::{Blocking, ComplexMethod, KernelSet};
 use tensorcontract::plan::{ElementOp, Operand};
 use tensorcontract::reference::{contract_reference, RefOperand};
-use tensorcontract::{Layout, Plan};
+use tensorcontract::{Layout, Plan, TensorView, TensorViewMut};
 
 // ---------------------------------------------------------------- utilities
 
@@ -1337,4 +1337,243 @@ fn element_op_must_match_the_plan() {
     assert_eq!(d, a);
     run(&conjugated, true, &mut d).unwrap();
     assert_eq!(d, a.iter().map(|z| z.conj()).collect::<Vec<_>>());
+}
+
+// ------------------------------------------- caller-supplied broadcast pool
+
+/// The caller-supplied-pool surface: a `BroadcastPool` handed to the engine
+/// from outside. The driver caps the partition at the pool width and *declines*
+/// the pool — falling back to `std::thread::scope` — when a pinned partition
+/// (`TENSORCONTRACT_PARTITION=pmxpn`) would exceed it, so the pool path can
+/// never deadlock on the `pm`-way barriers.
+#[cfg(feature = "rayon")]
+mod caller_pool {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tensorcontract::BroadcastPool;
+
+    /// `ij,jk->ik` with accumulation, executed one way, returned.
+    ///
+    /// `pool = None` runs the plain driver at `threads`; `Some` runs
+    /// `Plan::run_with_pool` with the pool's width capping the partition.
+    fn run_once(
+        shape: (i64, i64, i64),
+        threads: usize,
+        pool: Option<&dyn BroadcastPool>,
+        seed: u64,
+    ) -> Vec<f64> {
+        let (m, n, k) = shape;
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let la = Layout::col_major(&[m, k]);
+        let lb = Layout::col_major(&[k, n]);
+        let ld = Layout::col_major(&[m, n]);
+        let lc = Layout::col_major(&[m, n]);
+        let a: Vec<f64> = fill(la.storage_len() as usize, &mut rng);
+        let b: Vec<f64> = fill(lb.storage_len() as usize, &mut rng);
+        let c: Vec<f64> = fill(lc.storage_len() as usize, &mut rng);
+        let alpha: f64 = sample(&mut rng);
+        let beta: f64 = sample(&mut rng);
+        let start: Vec<f64> = fill(ld.storage_len() as usize, &mut rng);
+
+        let ia: &[i64] = &[0, 1];
+        let ib: &[i64] = &[1, 2];
+        let id: &[i64] = &[0, 2];
+        let plan = Plan::new(
+            Operand::new(&la, ia),
+            Operand::new(&lb, ib),
+            None,
+            Operand::new(&ld, id),
+        )
+        .expect("plan")
+        .with_threads(threads);
+
+        let mut got = start.clone();
+        match pool {
+            None => plan
+                .run(
+                    alpha,
+                    TensorView::new(&a, &la, ia),
+                    TensorView::new(&b, &lb, ib),
+                    beta,
+                    Some(TensorView::new(&c, &lc, id)),
+                    TensorViewMut::new(&mut got, &ld, id),
+                )
+                .expect("run"),
+            Some(pool) => plan
+                .run_with_pool(
+                    pool,
+                    alpha,
+                    TensorView::new(&a, &la, ia),
+                    TensorView::new(&b, &lb, ib),
+                    beta,
+                    Some(TensorView::new(&c, &lc, id)),
+                    TensorViewMut::new(&mut got, &ld, id),
+                )
+                .expect("run_with_pool"),
+        }
+        got
+    }
+
+    /// A pool that counts how often the driver actually used it, proving the
+    /// happy path really ran on the caller's threads and the decline tests
+    /// really declined.
+    struct CountingPool<'a> {
+        inner: &'a rayon::ThreadPool,
+        calls: &'a AtomicUsize,
+    }
+
+    impl BroadcastPool for CountingPool<'_> {
+        fn width(&self) -> usize {
+            self.inner.current_num_threads()
+        }
+        fn broadcast(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // The rayon inherent `broadcast` takes one closure; the trait
+            // method takes `(n, f)` with the driver's width guarantee.
+            BroadcastPool::broadcast(self.inner, n, f);
+        }
+    }
+
+    #[test]
+    fn rayon_pool_matches_serial_f64() {
+        let shape = (301, 197, 523);
+        let serial = run_once(shape, 1, None, 21);
+        let calls = AtomicUsize::new(0);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let counting = CountingPool {
+            inner: &pool,
+            calls: &calls,
+        };
+        let got = run_once(shape, 4, Some(&counting), 21);
+        assert_eq!(got, serial, "caller pool must be bitwise identical to serial");
+        assert!(
+            calls.load(Ordering::SeqCst) >= 1,
+            "the driver never used the caller-supplied pool"
+        );
+    }
+
+    #[test]
+    fn rayon_pool_matches_serial_c64() {
+        type C = Complex<f64>;
+        let shape = (211, 143, 401);
+        // Reuse the f64 helper's shape pattern via the generic reference path:
+        // compare the pooled run against `contract_reference` for c64.
+        let mut rng = ChaCha8Rng::seed_from_u64(24);
+        let (m, n, k) = shape;
+        let la = Layout::col_major(&[m, k]);
+        let lb = Layout::col_major(&[k, n]);
+        let ld = Layout::col_major(&[m, n]);
+        let a: Vec<C> = fill(la.storage_len() as usize, &mut rng);
+        let b: Vec<C> = fill(lb.storage_len() as usize, &mut rng);
+        let alpha: C = sample(&mut rng);
+        let start: Vec<C> = fill(ld.storage_len() as usize, &mut rng);
+        let ia: &[i64] = &[0, 1];
+        let ib: &[i64] = &[1, 2];
+        let id: &[i64] = &[0, 2];
+        let plan = Plan::new(
+            Operand::new(&la, ia),
+            Operand::new(&lb, ib),
+            None,
+            Operand::new(&ld, id),
+        )
+        .expect("plan")
+        .with_threads(4);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut got = start.clone();
+        plan.run_with_pool(
+            &pool,
+            alpha,
+            TensorView::new(&a, &la, ia),
+            TensorView::new(&b, &lb, ib),
+            C::zero(),
+            None,
+            TensorViewMut::new(&mut got, &ld, id),
+        )
+        .expect("run_with_pool");
+        let mut reference = start;
+        contract_reference::<C>(
+            alpha,
+            &RefOperand {
+                data: &a,
+                layout: &la,
+                idx: ia,
+                op: ElementOp::Identity,
+            },
+            &RefOperand {
+                data: &b,
+                layout: &lb,
+                idx: ib,
+                op: ElementOp::Identity,
+            },
+            C::zero(),
+            None,
+            &mut reference,
+            &ld,
+            id,
+            ElementOp::Identity,
+        )
+        .expect("reference");
+        for (index, (got, want)) in got.iter().zip(&reference).enumerate() {
+            let error = (*got - *want).norm();
+            assert!(
+                error < 1e-12,
+                "c64 via caller pool: value {index}: got {got}, oracle {want}, error {error}"
+            );
+        }
+    }
+
+    /// Regression for the review finding that sent this PoC back: a pinned
+    /// `TENSORCONTRACT_PARTITION=pmxpn` overrides the thread cap and can
+    /// produce `p > pool_width`; broadcasting only the first `p` cells of the
+    /// grid deadlocks on the `pm`-way barriers. Runs the child in a fresh
+    /// process so the env read-once cache is clean, and bounds the wait so a
+    /// hang (the bug) fails loudly instead of hanging CI.
+    #[test]
+    fn pinned_partition_beyond_pool_width_completes() {
+        let exe = std::env::current_exe().expect("test binary");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "caller_pool::pinned_partition_beyond_pool_width_child",
+                "--test-threads=1",
+            ])
+            .env("TENSORCONTRACT_PARTITION", "2x2")
+            .spawn()
+            .expect("spawn child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child hung: a pool narrower than the partition must be declined, not deadlock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert!(
+            status.success(),
+            "child failed under pinned 2x2 with a 2-thread pool: {status:?}"
+        );
+    }
+
+    /// The child half of the regression above. Runs with
+    /// `TENSORCONTRACT_PARTITION=2x2`, a 2-thread Rayon pool and
+    /// `with_threads(4)`: the pinned partition yields `p = 4 > 2`, the driver
+    /// must decline the pool and fall back to `std::thread::scope`, and the
+    /// result must still be bitwise identical to the plain serial run.
+    #[test]
+    fn pinned_partition_beyond_pool_width_child() {
+        let shape = (301, 197, 523);
+        let serial = run_once(shape, 1, None, 23);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let got = run_once(shape, 4, Some(&pool), 23);
+        assert_eq!(got, serial, "declined pool must still be bitwise identical");
+    }
 }

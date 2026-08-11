@@ -17,9 +17,15 @@ authors.workspace = true
 
 [dependencies]
 num-complex.workspace = true
+# Caller-supplied broadcast pool (see `BroadcastPool`): opt-in so the engine
+# keeps zero dependencies for callers that stay on the internal pool or serial.
+rayon = { version = "1", optional = true }
 
 [features]
 default = ["std"]
+# `BroadcastPool` implementation for `rayon::ThreadPool`: lets a caller hand
+# the engine its own thread pool so nested parallelism does not oversubscribe.
+rayon = ["dep:rayon"]
 # Gates the standard-library conveniences: the environment-variable overrides
 # (`TENSORCONTRACT_*`), the cache-descriptor probe's sysfs source, and the
 # `OnceLock` caches behind them. Turning it off compiles and keeps every default

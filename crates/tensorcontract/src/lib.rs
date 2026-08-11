@@ -350,6 +350,7 @@ pub use error::{Error, Result};
 pub use kernel::{Blocking, ComplexMethod, KernelSet};
 pub use layout::Layout;
 pub use plan::{ElementOp, Operand, Plan, PlanStats};
+pub use pool::BroadcastPool;
 
 /// An immutable operand: data, layout and index labels.
 ///
@@ -617,6 +618,62 @@ impl Plan {
         T::Real: KernelSet,
     {
         driver::execute(self, alpha, a, b, beta, c, d)
+    }
+
+    /// [`Plan::run`], on a caller-supplied broadcast pool.
+    ///
+    /// The pool's [`width`](crate::pool::BroadcastPool::width) caps the
+    /// threads this call may use, replacing the plan's own
+    /// ([`Plan::with_threads`] and `TENSORCONTRACT_THREADS` still bound it
+    /// from above). The engine declines the pool — and falls back to its own
+    /// spawning — when a pinned partition would exceed the pool width, so the
+    /// result is bitwise identical to every other path.
+    ///
+    /// # Errors
+    ///
+    /// As [`Plan::run`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_pool<T>(
+        &self,
+        pool: &dyn crate::pool::BroadcastPool,
+        alpha: T,
+        a: TensorView<'_, T>,
+        b: TensorView<'_, T>,
+        beta: T,
+        c: Option<TensorView<'_, T>>,
+        d: TensorViewMut<'_, T>,
+    ) -> Result<()>
+    where
+        T: Element,
+        T::Real: KernelSet,
+    {
+        self.check_ops(a.op, b.op, c.as_ref().map(|c| c.op), d.op)?;
+        self.check_bounds(
+            a.data.len(),
+            b.data.len(),
+            c.as_ref().map(|c| c.data.len()),
+            d.data.len(),
+        )?;
+        let cptr = match &c {
+            Some(c) => c.data.as_ptr(),
+            None => d.data.as_ptr(),
+        };
+        let beta = if c.is_none() { T::zero() } else { beta };
+        // SAFETY: bounds validated above; `d` is an exclusive borrow so it
+        // cannot alias `a`, `b` or `c`.
+        unsafe {
+            driver::execute_with_pool(
+                self,
+                alpha,
+                a.data.as_ptr(),
+                b.data.as_ptr(),
+                beta,
+                cptr,
+                d.data.as_mut_ptr(),
+                pool,
+            );
+        }
+        Ok(())
     }
 
     /// Each operand's element-wise op must be the one the plan was built with.

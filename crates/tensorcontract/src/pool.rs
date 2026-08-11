@@ -293,6 +293,53 @@ pub(crate) fn try_broadcast(n: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
     pool().try_broadcast(n, f)
 }
 
+/// A pool the driver can run its SPMD broadcast on, supplied by the caller.
+///
+/// `broadcast(n, f)` must run `f(0) … f(n - 1)` exactly once each, on `n`
+/// distinct threads that run concurrently, and return only after every call
+/// has finished. The driver's barriers are `pm`-way per column group, so
+/// folding surplus indices onto one thread is a deadlock: a participant waits
+/// for a group member that has already left. That is why the driver *declines*
+/// a pool whose [`width`](BroadcastPool::width) cannot serve the partition
+/// rather than degrading the broadcast — see [`crate::driver`].
+///
+/// The internal pool and [`std::thread::scope`] fallback remain the defaults;
+/// this trait is how a host that already owns a pool — a framework driving
+/// many contractions, a JAX-like tracer — hands it to the engine, so nested
+/// parallelism does not oversubscribe.
+pub trait BroadcastPool {
+    /// The number of threads that can run concurrently.
+    fn width(&self) -> usize;
+
+    /// Run `f(0) … f(n - 1)` concurrently, one call per thread, and wait.
+    fn broadcast(&self, n: usize, f: &(dyn Fn(usize) + Sync));
+}
+
+/// `rayon::ThreadPool::broadcast` is exactly the SPMD shape the driver needs:
+/// one closure per worker, run synchronously. Workers with `index >= n` no-op,
+/// which is sound because the driver never asks for more than
+/// [`width`](BroadcastPool::width) and declines otherwise.
+///
+/// The closure must not call nested Rayon work (`join`/`scope`/`spawn`) on the
+/// same pool: blocking a worker on a barrier while the whole pool is inside
+/// the broadcast is safe, waiting on *tasks* is not. The driver's cell closure
+/// never does the latter.
+#[cfg(feature = "rayon")]
+impl BroadcastPool for rayon::ThreadPool {
+    fn width(&self) -> usize {
+        self.current_num_threads()
+    }
+
+    fn broadcast(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.broadcast(|ctx| {
+            let i = ctx.index();
+            if i < n {
+                f(i);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
